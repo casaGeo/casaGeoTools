@@ -14,7 +14,7 @@
 #
 #  SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Self, cast
 from uuid import UUID, uuid4
@@ -24,16 +24,18 @@ import pandas as pd
 from ._errors import APIReturnTypeError, SubqueryError
 
 
-def _get_timestamp(
-    d: dict[str, Any], /, default: datetime | None = None
-) -> datetime | None:
+def _get_timestamp(d: Any, /, default: datetime | None = None) -> datetime | None:
+    if not isinstance(d, dict):
+        return default
     try:
         return datetime.fromisoformat(d["timestamp"])
     except (KeyError, TypeError, ValueError):
         return default
 
 
-def _get_request_id(d: dict[str, Any], /, default: UUID | None = None) -> UUID | None:
+def _get_request_id(d: Any, /, default: UUID | None = None) -> UUID | None:
+    if not isinstance(d, dict):
+        return default
     try:
         return UUID(d["request_id"])
     except (KeyError, TypeError, ValueError):
@@ -149,31 +151,37 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
         if json is None:
             json = {}
 
-        if not isinstance(json, dict):
-            msg = f"Invalid JSON response type: {type(json)}"
-            raise APIReturnTypeError(msg)
+        if not (
+            isinstance(json, dict)
+            and isinstance(jsonresults := json.get("results", []), list)
+            and isinstance(jsonerror := json.get("error", {}), dict)
+        ):
+            jsonresults = []
+            jsonerror = {
+                "code": "client_response_invalid",
+                "message": f"Invalid JSON response: {json!r}",
+            }
 
         self._json = json
         self._timestamp = _get_timestamp(json) or datetime.now()
         self._uuid = _get_request_id(json) or uuid4()
         self._ids = list(ids)
         self._options = dict(options)
-
-        jsonresults = self._json.get("results", [])
-        jsonerror = self._json.get("error", {})
-
-        for _ in range(len(jsonresults), len(ids)):
-            jsonresults.append({"error": jsonerror})
-
+        self._result_type = result_type
         self._results = [
-            result_type.from_json(
-                result,
-                index=index,
-                timestamp=self._timestamp,
-                uuid=self._uuid,  # NOTE: Should this be the correlation ID?
-            )
+            self._parse_result(result, index)
             for index, result in enumerate(jsonresults, start_index)
         ]
+
+        error_value = jsonerror or {
+            "code": "result_missing",
+            "message": "Result missing from JSON response",
+        }
+        error_result = {"error": error_value}
+
+        # Extend the list of results to match the list of IDs
+        for i in range(len(jsonresults), len(ids)):
+            self._results.append(self._parse_result(error_result, start_index + i))
 
     def __getitem__(self, index):
         return self._results[index]
@@ -191,6 +199,23 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
             for index, result in enumerate(self._results)
         ]
         return f"<{classname} {self._uuid} {results!r}>"
+
+    def _parse_result(self, result: Any, index: int) -> T:
+        try:
+            return self._result_type.from_json(
+                result,
+                index=index,
+                timestamp=self._timestamp,
+                uuid=self._uuid,  # NOTE: Should this be the correlation ID?
+            )
+        except Exception as error:
+            error.add_note(f"at index [{index!r}]")
+            return self._result_type(
+                _data={},
+                _error=error,
+                _timestamp=self._timestamp,
+                _uuid=self._uuid,
+            )
 
     def _make_dataframe(self, index: int, result: CasaGeoResult):
         try:
