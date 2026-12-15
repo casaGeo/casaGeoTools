@@ -144,6 +144,7 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
         ids: Sequence[Any],
         options: Mapping[str, Any],
         result_type: type[T] = CasaGeoResult,
+        start_index: int = 0,
     ):
         if json is None:
             json = {}
@@ -157,6 +158,13 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
         self._uuid = _get_request_id(json) or uuid4()
         self._ids = list(ids)
         self._options = dict(options)
+
+        jsonresults = self._json.get("results", [])
+        jsonerror = self._json.get("error", {})
+
+        for _ in range(len(jsonresults), len(ids)):
+            jsonresults.append({"error": jsonerror})
+
         self._results = [
             result_type.from_json(
                 result,
@@ -164,7 +172,7 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
                 timestamp=self._timestamp,
                 uuid=self._uuid,  # NOTE: Should this be the correlation ID?
             )
-            for index, result in enumerate(self._json.get("results", []))
+            for index, result in enumerate(jsonresults, start_index)
         ]
 
     def __getitem__(self, index):
@@ -190,7 +198,6 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
         except IndexError:
             id_ = index
 
-        # noinspection PyArgumentList
         df = result.dataframe(id_=id_, error_info=True, **self._options)
 
         if (err := result.error()) and not df.empty:
