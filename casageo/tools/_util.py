@@ -38,7 +38,7 @@ from shapely import Point
 from shapely.errors import DimensionError
 
 if TYPE_CHECKING:
-    import numpy as np
+    import shapely._typing  # pyright: ignore[reportMissingModuleSource]
 
 
 ietf_bcp47_language_tag_pattern = re.compile(r"[A-Za-z0-9]+(-[A-Za-z0-9]+)*")
@@ -89,7 +89,7 @@ def validate_here_api_food_type_code(string: str, /) -> str:
     return string
 
 
-def flexpolyline_points(encoded: str, /) -> "np.ndarray":
+def flexpolyline_points(encoded: str, /) -> "shapely._typing.GeoArray":
     """
     Decode a flexpolyline into an array of points.
 
@@ -104,10 +104,12 @@ def flexpolyline_points(encoded: str, /) -> "np.ndarray":
         encoded: The encoded flexpolyline.
 
     Returns:
-        np.ndarray: An array of points with either (lng, lat) or (lng, lat, z)
-        coordinates, depending on whether the input contained a third dimension.
+        shapely._typing.GeoArray: A NumPy array of points with either (lng, lat)
+        or (lng, lat, z) coordinates, depending on whether the input contained a
+        third dimension.
     """
-    return shapely.points([
+
+    return shapely.points([  # pyright: ignore[reportReturnType]
         (lng, lat, *z) for lat, lng, *z in flexpolyline.decoding.iter_decode(encoded)
     ])
 
