@@ -266,3 +266,16 @@ class MultiResult[T: CasaGeoResult](Sequence[T]):
             (self._make_dataframe(i, r) for i, r in enumerate(self._results)),
             ignore_index=True,
         )
+
+
+def multi_results_to_dataframe[T: CasaGeoResult](
+    multiresults: Iterable[MultiResult[T]], /
+) -> pd.DataFrame:
+    return pd.concat(
+        (
+            mr._make_dataframe(i, r)
+            for mr in multiresults
+            for i, r in enumerate(mr._results)
+        ),
+        ignore_index=True,
+    )

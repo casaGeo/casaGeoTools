@@ -23,9 +23,10 @@ import logging
 import math
 import os
 import sys
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Collection, Generator, Hashable, Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
+from itertools import batched
 from typing import Any, Final, cast
 
 from geopandas import GeoDataFrame
@@ -37,7 +38,7 @@ from shapely import (
 from typing_extensions import deprecated
 
 from casageo.tools import CasaGeoClient
-from casageo.tools._types import CasaGeoResult, MultiResult
+from casageo.tools._types import CasaGeoResult, MultiResult, multi_results_to_dataframe
 from casageo.tools._util import (
     and_then,
     delna,
@@ -135,6 +136,9 @@ DEFAULT_DIRECTION: Final[DirectionType] = DirectionType.OUTGOING
 
 # Isoline
 
+ISOLINE_CHUNK_SIZE: Final[int] = 5
+"""The internal chunk size for :func:`isoline` queries."""
+
 DEFAULT_RANGE_UNIT: Final[RangeUnit] = RangeUnit.MINUTES
 """The default unit for range values."""
 
@@ -145,6 +149,9 @@ RESULT_RANGE_UNIT_BY_TYPE: Final[Mapping[str, RangeUnit]] = {
 """The unit for returned range values by type."""
 
 # Routes
+
+ROUTES_CHUNK_SIZE: Final[int] = 5
+"""The internal chunk size for :func:`routes` queries."""
 
 MINIMUM_ALTERNATIVE_ROUTES: Final[int] = 0
 """The minimum number of alternative routes to compute."""
@@ -701,18 +708,18 @@ def isoline(
         InsufficientCreditsError: If the account does not have enough credits.
         CasaGeoError: If the request could not be executed for another reason.
     """
-    df = isoline_result(
+    mrs = isoline_results(
         client,
         queries,
         defaults,
         departure_info=departure_info,
         arrival_info=arrival_info,
         coordinates=coordinates,
-    ).dataframe()
-    return cast(GeoDataFrame, df)
+    )
+    return cast(GeoDataFrame, multi_results_to_dataframe(mrs))
 
 
-def isoline_result(
+def isoline_results(
     client: CasaGeoClient,
     queries: DataFrame,
     defaults: Mapping[str, Any] | None = None,
@@ -720,7 +727,7 @@ def isoline_result(
     departure_info: bool = False,
     arrival_info: bool = False,
     coordinates: bool = False,
-) -> MultiResult[IsolineResult]:
+) -> Generator[MultiResult[IsolineResult]]:
     """:meta private:"""
 
     fallbacks = [defaults] if defaults else []
@@ -735,39 +742,59 @@ def isoline_result(
         "coordinates": coordinates,
     }
 
-    json = client.request(
-        "POST",
-        "api/v2/isolines",
-        json={
-            "options": options,
-            "queries": [
-                delna({
-                    "position": and_then(getpoint(q, "position"), point_xy),
-                    "ranges": and_then(q.get("ranges"), split_if_str(",")),
-                    "ranges_unit": _isoline_ranges_unit(q, DEFAULT_RANGE_UNIT),
-                    "direction": q.get("direction", DEFAULT_DIRECTION),
-                    "language": q.get("language", client.preferred_language),
-                    "unit_system": q.get("unit_system", client.preferred_unit_system),
-                    "transport_mode": q.get("transport_mode", DEFAULT_TRANSPORT_MODE),
-                    "routing_mode": q.get("routing_mode", DEFAULT_ROUTING_MODE),
-                    "departure_time": and_then(q.get("departure_time"), iso_datetime),
-                    "arrival_time": and_then(q.get("arrival_time"), iso_datetime),
-                    "traffic": q.get("traffic"),
-                    "avoid_features": and_then(
-                        q.get("avoid_features"), split_if_str(",")
-                    ),
-                    "exclude_countries": and_then(
-                        q.get("exclude_countries"), split_if_str(",")
-                    ),
-                })
-                for q in to_records(queries, *fallbacks)
-            ],
-        },
-    )
+    jsonqueries = [
+        delna({
+            "position": and_then(getpoint(q, "position"), point_xy),
+            "ranges": and_then(q.get("ranges"), split_if_str(",")),
+            "ranges_unit": _isoline_ranges_unit(q, DEFAULT_RANGE_UNIT),
+            "direction": q.get("direction", DEFAULT_DIRECTION),
+            "language": q.get("language", client.preferred_language),
+            "unit_system": q.get("unit_system", client.preferred_unit_system),
+            "transport_mode": q.get("transport_mode", DEFAULT_TRANSPORT_MODE),
+            "routing_mode": q.get("routing_mode", DEFAULT_ROUTING_MODE),
+            "departure_time": and_then(q.get("departure_time"), iso_datetime),
+            "arrival_time": and_then(q.get("arrival_time"), iso_datetime),
+            "traffic": q.get("traffic"),
+            "avoid_features": and_then(q.get("avoid_features"), split_if_str(",")),
+            "exclude_countries": and_then(
+                q.get("exclude_countries"), split_if_str(",")
+            ),
+        })
+        for q in to_records(queries, *fallbacks)
+    ]
 
-    _logger.debug("Isolines Response: %r", json)
+    # Convert to a list immediately to catch errors early.
+    batches = list(batched(zip(ids, jsonqueries, strict=True), ISOLINE_CHUNK_SIZE))
 
-    return MultiResult(json=json, ids=ids, options=options, result_type=IsolineResult)
+    start_index = 0
+    for batch in batches:
+        try:
+            json = client.request(
+                "POST",
+                "api/v2/isolines",
+                json={
+                    "options": options,
+                    "queries": [q for _, q in batch],
+                },
+            )
+            _logger.debug("Isoline Response: %r", json)
+        except Exception as err:
+            _logger.exception("Isoline Request Error")
+            json = {
+                "error": {
+                    "code": "client_exception",
+                    "message": f"{err.__class__.__name__}: {err}",
+                },
+            }
+
+        yield MultiResult(
+            json=json,
+            ids=[i for i, _ in batch],
+            options=options,
+            result_type=IsolineResult,
+            start_index=start_index,
+        )
+        start_index += len(batch)
 
 
 def routes(
@@ -804,18 +831,18 @@ def routes(
         InsufficientCreditsError: If the account does not have enough credits.
         CasaGeoError: If the request could not be executed for another reason.
     """
-    df = routes_result(
+    mrs = routes_results(
         client,
         queries,
         defaults,
         departure_info=departure_info,
         arrival_info=arrival_info,
         coordinates=coordinates,
-    ).dataframe()
-    return cast(GeoDataFrame, df)
+    )
+    return cast(GeoDataFrame, multi_results_to_dataframe(mrs))
 
 
-def routes_result(
+def routes_results(
     client: CasaGeoClient,
     queries: DataFrame,
     defaults: Mapping[str, Any] | None = None,
@@ -823,7 +850,7 @@ def routes_result(
     departure_info: bool = False,
     arrival_info: bool = False,
     coordinates: bool = False,
-) -> MultiResult[RoutesResult]:
+) -> Generator[MultiResult[RoutesResult]]:
     """:meta private:"""
 
     fallbacks = [defaults] if defaults else []
@@ -838,38 +865,58 @@ def routes_result(
         "coordinates": coordinates,
     }
 
-    json = client.request(
-        "POST",
-        "api/v2/routes",
-        json={
-            "options": options,
-            "queries": [
-                delna({
-                    "origin": and_then(getpoint(q, "origin"), point_xy),
-                    "destination": and_then(getpoint(q, "destination"), point_xy),
-                    "alternatives": q.get("alternatives", DEFAULT_ALTERNATIVE_ROUTES),
-                    "language": q.get("language", client.preferred_language),
-                    "unit_system": q.get("unit_system", client.preferred_unit_system),
-                    "transport_mode": q.get("transport_mode", DEFAULT_TRANSPORT_MODE),
-                    "routing_mode": q.get("routing_mode", DEFAULT_ROUTING_MODE),
-                    "departure_time": and_then(q.get("departure_time"), iso_datetime),
-                    "arrival_time": and_then(q.get("arrival_time"), iso_datetime),
-                    "traffic": q.get("traffic"),
-                    "avoid_features": and_then(
-                        q.get("avoid_features"), split_if_str(",")
-                    ),
-                    "exclude_countries": and_then(
-                        q.get("exclude_countries"), split_if_str(",")
-                    ),
-                })
-                for q in to_records(queries, *fallbacks)
-            ],
-        },
-    )
+    jsonqueries = [
+        delna({
+            "origin": and_then(getpoint(q, "origin"), point_xy),
+            "destination": and_then(getpoint(q, "destination"), point_xy),
+            "alternatives": q.get("alternatives", DEFAULT_ALTERNATIVE_ROUTES),
+            "language": q.get("language", client.preferred_language),
+            "unit_system": q.get("unit_system", client.preferred_unit_system),
+            "transport_mode": q.get("transport_mode", DEFAULT_TRANSPORT_MODE),
+            "routing_mode": q.get("routing_mode", DEFAULT_ROUTING_MODE),
+            "departure_time": and_then(q.get("departure_time"), iso_datetime),
+            "arrival_time": and_then(q.get("arrival_time"), iso_datetime),
+            "traffic": q.get("traffic"),
+            "avoid_features": and_then(q.get("avoid_features"), split_if_str(",")),
+            "exclude_countries": and_then(
+                q.get("exclude_countries"), split_if_str(",")
+            ),
+        })
+        for q in to_records(queries, *fallbacks)
+    ]
 
-    _logger.debug("Routing Response: %r", json)
+    # Convert to a list immediately to catch errors early.
+    batches = list(batched(zip(ids, jsonqueries, strict=True), ROUTES_CHUNK_SIZE))
 
-    return MultiResult(json=json, ids=ids, options=options, result_type=RoutesResult)
+    start_index = 0
+    for batch in batches:
+        try:
+            json = client.request(
+                "POST",
+                "api/v2/routes",
+                json={
+                    "options": options,
+                    "queries": [q for _, q in batch],
+                },
+            )
+            _logger.debug("Routing Response: %r", json)
+        except Exception as err:
+            _logger.exception("Routing Request Error")
+            json = {
+                "error": {
+                    "code": "client_exception",
+                    "message": f"{err.__class__.__name__}: {err}",
+                },
+            }
+
+        yield MultiResult(
+            json=json,
+            ids=[i for i, _ in batch],
+            options=options,
+            result_type=RoutesResult,
+            start_index=start_index,
+        )
+        start_index += len(batch)
 
 
 def routesvia(
@@ -988,36 +1035,6 @@ def isolines(
         The function was renamed to :func:`isoline`.
     """
     return isoline(
-        client,
-        queries,
-        defaults,
-        departure_info=departure_info,
-        arrival_info=arrival_info,
-        coordinates=coordinates,
-    )
-
-
-@deprecated(
-    "Function spatial.isolines_result() is a deprecated alias for spatial.isoline_result()"
-)
-def isolines_result(
-    client: CasaGeoClient,
-    queries: DataFrame,
-    defaults: Mapping[str, Any] | None = None,
-    *,
-    departure_info: bool = False,
-    arrival_info: bool = False,
-    coordinates: bool = False,
-) -> MultiResult[IsolineResult]:
-    """
-    Deprecated alias for :func:`isoline_result`.
-
-    .. version-deprecated:: 1.1.0
-        The function was renamed to :func:`isoline_result`.
-
-    :meta private:
-    """
-    return isoline_result(
         client,
         queries,
         defaults,

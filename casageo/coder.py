@@ -22,8 +22,9 @@ import argparse
 import logging
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from enum import StrEnum
+from itertools import batched
 from typing import Any, Final, cast
 
 from geopandas import GeoDataFrame
@@ -31,7 +32,7 @@ from pandas import DataFrame
 from typing_extensions import deprecated
 
 from casageo.tools import CasaGeoClient, _util
-from casageo.tools._types import CasaGeoResult, MultiResult
+from casageo.tools._types import CasaGeoResult, MultiResult, multi_results_to_dataframe
 from casageo.tools._util import (
     and_then,
     delna,
@@ -76,6 +77,9 @@ DEFAULT_POSTAL_CODE_MODE: Final[PostalCodeMode] = PostalCodeMode.DEFAULT
 
 # Geocode
 
+GEOCODE_CHUNK_SIZE: Final[int] = 5
+"""The internal chunk size for :func:`geocode` queries."""
+
 MINIMUM_GEOCODE_LIMIT: Final[int] = 1
 """The minimum limit on the number of computed results for :func:`geocode` queries."""
 
@@ -86,6 +90,9 @@ DEFAULT_GEOCODE_LIMIT: Final[int] = 20
 """The default limit on the number of computed results for :func:`geocode` queries."""
 
 # POI
+
+POI_CHUNK_SIZE: Final[int] = 5
+"""The internal chunk size for :func:`poi` queries."""
 
 MINIMUM_POI_LIMIT: Final[int] = 1
 """The minimum limit on the number of computed results for :func:`poi` queries."""
@@ -436,18 +443,18 @@ def geocode(
         InsufficientCreditsError: If the account does not have enough credits.
         CasaGeoError: If the request could not be executed for another reason.
     """
-    df = geocode_result(
+    mrs = geocode_results(
         client,
         queries,
         defaults,
         address_details=address_details,
         coordinates=coordinates,
         match_quality=match_quality,
-    ).dataframe()
-    return cast(GeoDataFrame, df)
+    )
+    return cast(GeoDataFrame, multi_results_to_dataframe(mrs))
 
 
-def geocode_result(
+def geocode_results(
     client: CasaGeoClient,
     queries: DataFrame,
     defaults: Mapping[str, Any] | None = None,
@@ -455,7 +462,7 @@ def geocode_result(
     address_details: bool = False,
     coordinates: bool = False,
     match_quality: bool = False,
-) -> MultiResult[GeocodeResult]:
+) -> Generator[MultiResult[GeocodeResult]]:
     """:meta private:"""
 
     fallbacks = [defaults] if defaults else []
@@ -470,44 +477,62 @@ def geocode_result(
         "match_quality": match_quality,
     }
 
-    json = client.request(
-        "POST",
-        "api/v2/address",
-        json={
-            "options": options,
-            "queries": [
-                delna({
-                    "address": q.get("address"),
-                    "country": q.get("country"),
-                    "state": q.get("state"),
-                    "county": q.get("county"),
-                    "city": q.get("city"),
-                    "district": q.get("district"),
-                    "street": q.get("street"),
-                    "housenumber": q.get("housenumber"),
-                    "postalcode": q.get("postalcode"),
-                    "position": and_then(getpoint(q, "position"), point_xy),
-                    "language": q.get("language", client.preferred_language),
-                    "political_view": q.get(
-                        "political_view", client.preferred_political_view
-                    ),
-                    "limit": q.get("limit", DEFAULT_GEOCODE_LIMIT),
-                    "countries": and_then(q.get("countries"), split_if_str(",")),
-                    "address_names_mode": q.get(
-                        "address_names_mode", DEFAULT_ADDRESS_NAMES_MODE
-                    ),
-                    "postal_code_mode": q.get(
-                        "postal_code_mode", DEFAULT_POSTAL_CODE_MODE
-                    ),
-                })
-                for q in to_records(queries, *fallbacks)
-            ],
-        },
-    )
+    jsonqueries = [
+        delna({
+            "address": q.get("address"),
+            "country": q.get("country"),
+            "state": q.get("state"),
+            "county": q.get("county"),
+            "city": q.get("city"),
+            "district": q.get("district"),
+            "street": q.get("street"),
+            "housenumber": q.get("housenumber"),
+            "postalcode": q.get("postalcode"),
+            "position": and_then(getpoint(q, "position"), point_xy),
+            "language": q.get("language", client.preferred_language),
+            "political_view": q.get("political_view", client.preferred_political_view),
+            "limit": q.get("limit", DEFAULT_GEOCODE_LIMIT),
+            "countries": and_then(q.get("countries"), split_if_str(",")),
+            "address_names_mode": q.get(
+                "address_names_mode", DEFAULT_ADDRESS_NAMES_MODE
+            ),
+            "postal_code_mode": q.get("postal_code_mode", DEFAULT_POSTAL_CODE_MODE),
+        })
+        for q in to_records(queries, *fallbacks)
+    ]
 
-    _logger.debug("Address Response: %r", json)
+    # Convert to a list immediately to catch errors early.
+    batches = list(batched(zip(ids, jsonqueries, strict=True), GEOCODE_CHUNK_SIZE))
 
-    return MultiResult(json=json, ids=ids, options=options, result_type=GeocodeResult)
+    start_index = 0
+    for batch in batches:
+        try:
+            json = client.request(
+                "POST",
+                "api/v2/address",
+                json={
+                    "options": options,
+                    "queries": [q for _, q in batch],
+                },
+            )
+            _logger.debug("Address Response: %r", json)
+        except Exception as err:
+            _logger.exception("Address Request Error")
+            json = {
+                "error": {
+                    "code": "client_exception",
+                    "message": f"{err.__class__.__name__}: {err}",
+                },
+            }
+
+        yield MultiResult(
+            json=json,
+            ids=[i for i, _ in batch],
+            options=options,
+            result_type=GeocodeResult,
+            start_index=start_index,
+        )
+        start_index += len(batch)
 
 
 def poi(
@@ -545,18 +570,18 @@ def poi(
         InsufficientCreditsError: If the account does not have enough credits.
         CasaGeoError: If the request could not be executed for another reason.
     """
-    df = poi_result(
+    mrs = poi_results(
         client,
         queries,
         defaults,
         address_details=address_details,
         coordinates=coordinates,
         category_codes=category_codes,
-    ).dataframe()
-    return cast(GeoDataFrame, df)
+    )
+    return cast(GeoDataFrame, multi_results_to_dataframe(mrs))
 
 
-def poi_result(
+def poi_results(
     client: CasaGeoClient,
     queries: DataFrame,
     defaults: Mapping[str, Any] | None = None,
@@ -564,7 +589,7 @@ def poi_result(
     address_details: bool = False,
     coordinates: bool = False,
     category_codes: bool = False,
-) -> MultiResult[PoiResult]:
+) -> Generator[MultiResult[PoiResult]]:
     """:meta private:"""
 
     fallbacks = [defaults] if defaults else []
@@ -579,35 +604,53 @@ def poi_result(
         "category_codes": category_codes,
     }
 
-    json = client.request(
-        "POST",
-        "api/v2/poi",
-        json={
-            "options": options,
-            "queries": [
-                delna({
-                    "position": and_then(getpoint(q, "position"), point_xy),
-                    "language": q.get("language", client.preferred_language),
-                    "political_view": q.get(
-                        "political_view", client.preferred_political_view
-                    ),
-                    "limit": q.get("limit", DEFAULT_POI_LIMIT),
-                    "countries": and_then(q.get("countries"), split_if_str(",")),
-                    "address_names_mode": q.get(
-                        "address_names_mode", DEFAULT_ADDRESS_NAMES_MODE
-                    ),
-                    "postal_code_mode": q.get(
-                        "postal_code_mode", DEFAULT_POSTAL_CODE_MODE
-                    ),
-                })
-                for q in to_records(queries, *fallbacks)
-            ],
-        },
-    )
+    jsonqueries = [
+        delna({
+            "position": and_then(getpoint(q, "position"), point_xy),
+            "language": q.get("language", client.preferred_language),
+            "political_view": q.get("political_view", client.preferred_political_view),
+            "limit": q.get("limit", DEFAULT_POI_LIMIT),
+            "countries": and_then(q.get("countries"), split_if_str(",")),
+            "address_names_mode": q.get(
+                "address_names_mode", DEFAULT_ADDRESS_NAMES_MODE
+            ),
+            "postal_code_mode": q.get("postal_code_mode", DEFAULT_POSTAL_CODE_MODE),
+        })
+        for q in to_records(queries, *fallbacks)
+    ]
 
-    _logger.debug("POI Response: %r", json)
+    # Convert to a list immediately to catch errors early.
+    batches = list(batched(zip(ids, jsonqueries, strict=True), POI_CHUNK_SIZE))
 
-    return MultiResult(json=json, ids=ids, options=options, result_type=PoiResult)
+    start_index = 0
+    for batch in batches:
+        try:
+            json = client.request(
+                "POST",
+                "api/v2/poi",
+                json={
+                    "options": options,
+                    "queries": [q for _, q in batch],
+                },
+            )
+            _logger.debug("POI Response: %r", json)
+        except Exception as err:
+            _logger.exception("POI Request Error")
+            json = {
+                "error": {
+                    "code": "client_exception",
+                    "message": f"{err.__class__.__name__}: {err}",
+                },
+            }
+
+        yield MultiResult(
+            json=json,
+            ids=[i for i, _ in batch],
+            options=options,
+            result_type=PoiResult,
+            start_index=start_index,
+        )
+        start_index += len(batch)
 
 
 @deprecated("Function coder.address() is a deprecated alias for coder.geocode()")
@@ -627,36 +670,6 @@ def address(
         The function was renamed to :func:`geocode`.
     """
     return geocode(
-        client,
-        queries,
-        defaults,
-        address_details=address_details,
-        coordinates=coordinates,
-        match_quality=match_quality,
-    )
-
-
-@deprecated(
-    "Function coder.address_result() is a deprecated alias for coder.geocode_result()"
-)
-def address_result(
-    client: CasaGeoClient,
-    queries: DataFrame,
-    defaults: Mapping[str, Any] | None = None,
-    *,
-    address_details: bool = False,
-    coordinates: bool = False,
-    match_quality: bool = False,
-) -> MultiResult[GeocodeResult]:
-    """
-    Deprecated alias for :func:`geocode_result`.
-
-    .. version-deprecated:: 1.1.0
-        The function was renamed to :func:`geocode_result`.
-
-    :meta private:
-    """
-    return geocode_result(
         client,
         queries,
         defaults,
