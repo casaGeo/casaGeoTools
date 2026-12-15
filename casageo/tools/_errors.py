@@ -17,18 +17,20 @@
 
 class CasaGeoError(Exception):
     # TODO: Exception hierarchy wrapping low-level and API errors.
-    pass
+    code = "generic"
 
 
 class APIValueError(CasaGeoError, ValueError):
-    pass
+    code = "client_response_invalid"
 
 
 class APIReturnTypeError(CasaGeoError, TypeError):
-    pass
+    code = "client_response_invalid"
 
 
 class InsufficientCreditsError(CasaGeoError):
+    code = "insufficient_credits"
+
     def __init__(
         self,
         message: str | None = None,
